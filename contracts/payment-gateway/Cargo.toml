@@ -1,0 +1,21 @@
+[package]
+name = "payment-gateway"
+description = "Payment links for Truway treasuries: an organisation opens a checkout for an amount, project and funding source, and whoever pays it funds the treasury in one step."
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = { workspace = true }
+truway-common = { workspace = true }
+
+[dev-dependencies]
+soroban-sdk = { workspace = true, features = ["testutils"] }
