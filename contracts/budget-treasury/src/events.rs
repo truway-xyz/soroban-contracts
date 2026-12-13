@@ -1,7 +1,7 @@
 //! Events of the Proof of Spend open standard (`proof-of-spend/1`).
 //! See `docs/proof-of-spend.md`. Names and fields are part of the standard.
 
-use soroban_sdk::{contractevent, Address, BytesN, Symbol};
+use soroban_sdk::{contractevent, Address, BytesN, Symbol, Vec};
 
 use crate::types::Role;
 
@@ -140,4 +140,32 @@ pub struct ContractUpgraded {
     pub wasm_hash: BytesN<32>,
     pub proposer: Address,
     pub approver: Address,
+}
+
+/// Topics: `("agent_set", agent)`. An agent was granted membership or had its
+/// policy changed. Added in 0.5.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AgentSet {
+    #[topic]
+    pub agent: Address,
+    pub allowed: Vec<Symbol>,
+    pub daily_cap: u32,
+    pub proposal_id: u64,
+    pub proposer: Address,
+    pub approver: Address,
+}
+
+/// Topics: `("agent_proposed", agent)`. Emitted next to `proposal_created`
+/// when the proposer is an agent, so readers can tell machine proposals from
+/// human ones and see how much of its daily allowance it has used.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AgentProposed {
+    #[topic]
+    pub agent: Address,
+    pub proposal_id: u64,
+    pub kind: Symbol,
+    pub used_today: u32,
+    pub daily_cap: u32,
 }

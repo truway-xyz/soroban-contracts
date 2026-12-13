@@ -8,6 +8,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `budget-treasury` 0.5.0 (agents): `Role::Agent` for automated members with their own key.
+  Agents are granted only through `Action::SetAgent`, which carries an `AgentPolicy` (kinds they
+  may propose, limited to `expense` and `pay`, and a daily cap of up to 500). They can never
+  approve, and can reject only their own proposals. New events `agent_set` and `agent_proposed`,
+  new errors 17 to 19, and reads `version`, `agent_policy` and `agent_usage`. New enum variants
+  are appended, so state written by 0.4.0 still decodes after an in-place upgrade.
 - `budget-treasury` 0.4.0, reference implementation of Proof of Spend (`proof-of-spend/1`):
   budget lines per project, line and funding source with an accounting code and a currency;
   `RecordExpense` for expenses paid outside the ledger and `Pay` for payments from funds held in

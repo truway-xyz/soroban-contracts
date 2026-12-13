@@ -1,17 +1,18 @@
 use soroban_sdk::{
     contract, contractimpl, contractmeta, panic_with_error, symbol_short, token, Address, BytesN,
-    ContractExecutable, Env, Map, Symbol, Vec,
+    ContractExecutable, Env, Map, String, Symbol, Vec,
 };
 use truway_common::ttl;
 
 use crate::events::{
-    BudgetSet, ContractUpgraded, ExpenseRecorded, MemberAdded, MemberRemoved, PaymentExecuted,
-    ProjectFunded, ProposalCreated, ProposalExecuted, ProposalRejected,
+    AgentProposed, AgentSet, BudgetSet, ContractUpgraded, ExpenseRecorded, MemberAdded,
+    MemberRemoved, PaymentExecuted, ProjectFunded, ProposalCreated, ProposalExecuted,
+    ProposalRejected,
 };
 use crate::storage;
 use crate::types::{
-    Action, BudgetChange, BudgetLine, Error, Expense, FundKey, LineKey, MemberChange, Payment,
-    Proposal, ProposalStatus, Role,
+    Action, AgentGrant, AgentPolicy, BudgetChange, BudgetLine, Error, Expense, FundKey, LineKey,
+    MemberChange, Payment, Proposal, ProposalStatus, Role,
 };
 
 // Declares the open standard this contract implements, so indexers, auditors
@@ -22,6 +23,15 @@ contractmeta!(key = "event_schema", val = "proof-of-spend/1");
 /// their number is bounded. A treasury has a handful of signers; field teams
 /// that only propose expenses fit comfortably.
 pub const MAX_MEMBERS: u32 = 32;
+
+/// Version of this code. Read by off-chain services to know which features
+/// are live (the WASM hash says *that* the code changed, this says *what*).
+pub const VERSION: &str = "0.5.0";
+
+/// Highest daily cap an agent policy may carry.
+pub const MAX_AGENT_DAILY_CAP: u32 = 500;
+
+const DAY_SECONDS: u64 = 86_400;
 
 #[contract]
 pub struct BudgetTreasury;
@@ -38,7 +48,46 @@ fn kind_of(action: &Action) -> Symbol {
         Action::AddMember(_) => symbol_short!("add_mbr"),
         Action::RemoveMember(_) => symbol_short!("rm_mbr"),
         Action::Upgrade(_) => symbol_short!("upgrade"),
+        Action::SetAgent(_) => symbol_short!("set_agent"),
     }
+}
+
+/// Kinds an agent may ever be allowed to propose. Budgets, membership and
+/// code changes stay with people.
+fn delegable(kind: &Symbol) -> bool {
+    *kind == symbol_short!("expense") || *kind == symbol_short!("pay")
+}
+
+fn check_agent_grant(env: &Env, g: &AgentGrant) -> Result<(), Error> {
+    if g.policy.allowed.is_empty()
+        || g.policy.daily_cap == 0
+        || g.policy.daily_cap > MAX_AGENT_DAILY_CAP
+    {
+        return Err(Error::AgentPolicyRequired);
+    }
+    if g.policy.allowed.iter().any(|k| !delegable(&k)) {
+        return Err(Error::AgentNotAllowed);
+    }
+    members_with_role(env, &g.agent, Role::Agent).map(|_| ())
+}
+
+/// Counts one more proposal against the agent's daily cap, or refuses it.
+fn spend_agent_allowance(
+    env: &Env,
+    agent: &Address,
+    kind: &Symbol,
+) -> Result<(u32, AgentPolicy), Error> {
+    let policy = storage::agent_policy(env, agent).ok_or(Error::AgentPolicyRequired)?;
+    if !policy.allowed.contains(kind) || !delegable(kind) {
+        return Err(Error::AgentNotAllowed);
+    }
+    let day = env.ledger().timestamp() / DAY_SECONDS;
+    let used = storage::agent_day_count(env, agent, day);
+    if used >= policy.daily_cap {
+        return Err(Error::AgentDailyCap);
+    }
+    storage::set_agent_day_count(env, agent, day, used + 1);
+    Ok((used + 1, policy))
 }
 
 /// Membership and code changes can lock or capture the treasury, so only an
@@ -46,7 +95,7 @@ fn kind_of(action: &Action) -> Symbol {
 fn is_sensitive(action: &Action) -> bool {
     matches!(
         action,
-        Action::AddMember(_) | Action::RemoveMember(_) | Action::Upgrade(_)
+        Action::AddMember(_) | Action::RemoveMember(_) | Action::Upgrade(_) | Action::SetAgent(_)
     )
 }
 
@@ -143,8 +192,15 @@ fn keeps_quorum(members: &Map<Address, Role>) -> bool {
 
 /// Members after adding `m` (or changing its role), if the result is valid.
 fn members_with(env: &Env, m: &MemberChange) -> Result<Map<Address, Role>, Error> {
+    if m.role == Role::Agent {
+        return Err(Error::AgentPolicyRequired);
+    }
+    members_with_role(env, &m.member, m.role)
+}
+
+fn members_with_role(env: &Env, member: &Address, role: Role) -> Result<Map<Address, Role>, Error> {
     let mut members = storage::members(env);
-    members.set(m.member.clone(), m.role);
+    members.set(member.clone(), role);
     if members.len() > MAX_MEMBERS {
         return Err(Error::TooManyMembers);
     }
@@ -175,6 +231,7 @@ fn validate(env: &Env, action: &Action) -> Result<(), Error> {
         Action::Pay(p) => check_payment(env, p).map(|_| ()),
         Action::AddMember(m) => members_with(env, m).map(|_| ()),
         Action::RemoveMember(member) => members_without(env, member).map(|_| ()),
+        Action::SetAgent(g) => check_agent_grant(env, g),
         Action::Upgrade(_) => Ok(()),
     }
 }
@@ -252,16 +309,32 @@ impl BudgetTreasury {
     pub fn propose(env: Env, proposer: Address, action: Action) -> Result<u64, Error> {
         proposer.require_auth();
         let role = role_of(&env, &proposer).ok_or(Error::Unauthorized)?;
+        let kind = kind_of(&action);
         let allowed = match &action {
             Action::RecordExpense(_) | Action::Pay(_) => role != Role::Approver,
             _ => role == Role::Admin,
         };
+        if role == Role::Agent {
+            // Authorization before validation: an agent learns nothing about
+            // state it may not touch.
+            let policy =
+                storage::agent_policy(&env, &proposer).ok_or(Error::AgentPolicyRequired)?;
+            if !delegable(&kind) || !policy.allowed.contains(&kind) {
+                return Err(Error::AgentNotAllowed);
+            }
+        }
         if !allowed {
             return Err(Error::Unauthorized);
         }
         validate(&env, &action)?;
+        // Checked after validation, so a rejected action does not use up
+        // the agent's allowance.
+        let agent_use = if role == Role::Agent {
+            Some(spend_agent_allowance(&env, &proposer, &kind)?)
+        } else {
+            None
+        };
         let id = storage::next_id(&env);
-        let kind = kind_of(&action);
         let proposal = Proposal {
             id,
             proposer: proposer.clone(),
@@ -273,6 +346,16 @@ impl BudgetTreasury {
         };
         storage::set_proposal(&env, &proposal);
         ttl::extend_instance(&env);
+        if let Some((used_today, policy)) = agent_use {
+            AgentProposed {
+                agent: proposer.clone(),
+                proposal_id: id,
+                kind: kind.clone(),
+                used_today,
+                daily_cap: policy.daily_cap,
+            }
+            .publish(&env);
+        }
         ProposalCreated { id, proposer, kind }.publish(&env);
         Ok(id)
     }
@@ -282,7 +365,7 @@ impl BudgetTreasury {
     pub fn approve(env: Env, approver: Address, id: u64) -> Result<(), Error> {
         approver.require_auth();
         let role = role_of(&env, &approver).ok_or(Error::Unauthorized)?;
-        if role == Role::Operator {
+        if role == Role::Operator || role == Role::Agent {
             return Err(Error::Unauthorized);
         }
         let mut proposal = storage::proposal(&env, id).ok_or(Error::NotFound)?;
@@ -324,7 +407,7 @@ impl BudgetTreasury {
         let may_decide = match role {
             Role::Admin => true,
             Role::Approver => !is_sensitive(&proposal.action),
-            Role::Operator => false,
+            Role::Operator | Role::Agent => false,
         };
         if !own && !may_decide {
             return Err(Error::Unauthorized);
@@ -443,6 +526,7 @@ impl BudgetTreasury {
             }
             Action::RemoveMember(member) => {
                 storage::set_members(env, &members_without(env, member)?);
+                storage::remove_agent_policy(env, member);
                 MemberRemoved {
                     member: member.clone(),
                 }
@@ -459,11 +543,42 @@ impl BudgetTreasury {
                 env.deployer()
                     .update_current_contract(ContractExecutable::Wasm(hash.clone()));
             }
+            Action::SetAgent(g) => {
+                check_agent_grant(env, g)?;
+                storage::set_members(env, &members_with_role(env, &g.agent, Role::Agent)?);
+                storage::set_agent_policy(env, &g.agent, &g.policy);
+                AgentSet {
+                    agent: g.agent.clone(),
+                    allowed: g.policy.allowed.clone(),
+                    daily_cap: g.policy.daily_cap,
+                    proposal_id: proposal.id,
+                    proposer: proposal.proposer.clone(),
+                    approver: approver.clone(),
+                }
+                .publish(env);
+            }
         }
         Ok(())
     }
 
     // ---- Reads ----
+
+    pub fn version(env: Env) -> String {
+        String::from_str(&env, VERSION)
+    }
+
+    pub fn agent_policy(env: Env, agent: Address) -> Option<AgentPolicy> {
+        storage::agent_policy(&env, &agent)
+    }
+
+    /// Proposals `agent` has opened today (UTC) and its cap.
+    pub fn agent_usage(env: Env, agent: Address) -> (u32, u32) {
+        let day = env.ledger().timestamp() / DAY_SECONDS;
+        let cap = storage::agent_policy(&env, &agent)
+            .map(|p| p.daily_cap)
+            .unwrap_or(0);
+        (storage::agent_day_count(&env, &agent, day), cap)
+    }
 
     pub fn token(env: Env) -> Address {
         storage::token(&env)

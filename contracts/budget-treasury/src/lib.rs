@@ -29,13 +29,16 @@ mod types;
 #[cfg(test)]
 mod test;
 
-pub use contract::{BudgetTreasury, BudgetTreasuryClient, MAX_MEMBERS};
+pub use contract::{
+    BudgetTreasury, BudgetTreasuryClient, MAX_AGENT_DAILY_CAP, MAX_MEMBERS, VERSION,
+};
 pub use events::{
-    BudgetSet, ContractUpgraded, ExpenseRecorded, MemberAdded, MemberRemoved, PaymentExecuted,
-    ProjectFunded, ProposalCreated, ProposalExecuted, ProposalRejected,
+    AgentProposed, AgentSet, BudgetSet, ContractUpgraded, ExpenseRecorded, MemberAdded,
+    MemberRemoved, PaymentExecuted, ProjectFunded, ProposalCreated, ProposalExecuted,
+    ProposalRejected,
 };
 pub use storage::DataKey;
 pub use types::{
-    Action, BudgetChange, BudgetLine, Error, Expense, FundKey, LineKey, MemberChange, Payment,
-    Proposal, ProposalStatus, Role,
+    Action, AgentGrant, AgentPolicy, BudgetChange, BudgetLine, Error, Expense, FundKey, LineKey,
+    MemberChange, Payment, Proposal, ProposalStatus, Role,
 };

@@ -4,10 +4,11 @@
 extern crate std;
 
 use crate::{
-    Action, BudgetChange, BudgetTreasury, BudgetTreasuryClient, Error, Expense, ExpenseRecorded,
-    MemberChange, Payment, PaymentExecuted, ProposalExecuted, ProposalStatus, Role, MAX_MEMBERS,
+    Action, AgentGrant, AgentPolicy, BudgetChange, BudgetTreasury, BudgetTreasuryClient, Error,
+    Expense, ExpenseRecorded, MemberChange, Payment, PaymentExecuted, ProposalExecuted,
+    ProposalStatus, Role, MAX_MEMBERS,
 };
-use soroban_sdk::testutils::{Address as _, Events as _};
+use soroban_sdk::testutils::{Address as _, Events as _, Ledger as _};
 use soroban_sdk::{symbol_short, token, vec, xdr, Address, BytesN, Env, Event, Symbol};
 
 struct Ctx {
@@ -869,4 +870,234 @@ fn governance_events_follow_the_standard() {
     c.client.reject(&c.approver, &pid);
     let events = c.env.events().all().filter_by_contract(&addr);
     assert_shape(&events.events()[0], "proposal_rejected", &["rejected_by"]);
+}
+
+// ---- Agents (0.5) ----
+
+fn grant(c: &Ctx, agent: &Address, kinds: &[&str], cap: u32) -> Action {
+    let mut allowed = soroban_sdk::Vec::new(&c.env);
+    for k in kinds {
+        allowed.push_back(Symbol::new(&c.env, k));
+    }
+    Action::SetAgent(AgentGrant {
+        agent: agent.clone(),
+        policy: AgentPolicy {
+            allowed,
+            daily_cap: cap,
+        },
+    })
+}
+
+#[test]
+fn version_is_reported() {
+    let c = setup();
+    assert_eq!(
+        c.client.version(),
+        soroban_sdk::String::from_str(&c.env, "0.5.0")
+    );
+}
+
+#[test]
+fn an_agent_exists_only_with_a_policy() {
+    let c = setup();
+    let agent = Address::generate(&c.env);
+    let via_add_member = Action::AddMember(MemberChange {
+        member: agent.clone(),
+        role: Role::Agent,
+    });
+    assert_eq!(
+        c.client.try_propose(&c.coordinator, &via_add_member),
+        Err(Ok(Error::AgentPolicyRequired))
+    );
+    assert_eq!(
+        c.client
+            .try_propose(&c.coordinator, &grant(&c, &agent, &[], 5)),
+        Err(Ok(Error::AgentPolicyRequired))
+    );
+    assert_eq!(
+        c.client
+            .try_propose(&c.coordinator, &grant(&c, &agent, &["expense"], 0)),
+        Err(Ok(Error::AgentPolicyRequired))
+    );
+    // Budgets, membership and upgrades can never be delegated.
+    assert_eq!(
+        c.client.try_propose(
+            &c.coordinator,
+            &grant(&c, &agent, &["expense", "budget"], 5)
+        ),
+        Err(Ok(Error::AgentNotAllowed))
+    );
+    pass(&c, &grant(&c, &agent, &["expense"], 5));
+    assert_eq!(c.client.role(&agent), Some(Role::Agent));
+    assert_eq!(c.client.agent_policy(&agent).unwrap().daily_cap, 5);
+}
+
+#[test]
+fn an_agent_proposes_within_its_policy_and_never_decides() {
+    let c = setup();
+    cop_lines(&c);
+    let agent = Address::generate(&c.env);
+    pass(&c, &grant(&c, &agent, &["expense"], 10));
+
+    let pid = c.client.propose(
+        &agent,
+        &expense(&c, funder_a(&c.env), 100_0000000, id(&c.env, 60)),
+    );
+    // Not its own proposal, not anyone else's.
+    assert_eq!(
+        c.client.try_approve(&agent, &pid),
+        Err(Ok(Error::Unauthorized))
+    );
+    let human = c.client.propose(
+        &c.coordinator,
+        &expense(&c, funder_a(&c.env), 1_0000000, id(&c.env, 61)),
+    );
+    assert_eq!(
+        c.client.try_approve(&agent, &human),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert_eq!(
+        c.client.try_reject(&agent, &human),
+        Err(Ok(Error::Unauthorized))
+    );
+
+    // Outside its policy.
+    assert_eq!(
+        c.client
+            .try_propose(&agent, &pay(&c, funder_a(&c.env), 1, id(&c.env, 62))),
+        Err(Ok(Error::AgentNotAllowed))
+    );
+    assert_eq!(
+        c.client.try_propose(
+            &agent,
+            &budget(&c, funder_a(&c.env), symbol_short!("COP"), 1)
+        ),
+        Err(Ok(Error::AgentNotAllowed))
+    );
+
+    // A person approves what the agent proposed.
+    c.client.approve(&c.approver, &pid);
+    assert_eq!(
+        c.client.proposal(&pid).unwrap().status,
+        ProposalStatus::Executed
+    );
+
+    // The agent may withdraw its own proposal.
+    let own = c.client.propose(
+        &agent,
+        &expense(&c, funder_a(&c.env), 1_0000000, id(&c.env, 63)),
+    );
+    c.client.reject(&agent, &own);
+    assert_eq!(
+        c.client.proposal(&own).unwrap().status,
+        ProposalStatus::Rejected
+    );
+}
+
+#[test]
+fn an_agent_is_capped_per_day() {
+    let c = setup();
+    cop_lines(&c);
+    let agent = Address::generate(&c.env);
+    pass(&c, &grant(&c, &agent, &["expense"], 2));
+    c.env.ledger().set_timestamp(1_000);
+
+    for n in 0..2u8 {
+        c.client.propose(
+            &agent,
+            &expense(&c, funder_a(&c.env), 1_0000000, id(&c.env, 70 + n)),
+        );
+    }
+    assert_eq!(
+        c.client.try_propose(
+            &agent,
+            &expense(&c, funder_a(&c.env), 1_0000000, id(&c.env, 72))
+        ),
+        Err(Ok(Error::AgentDailyCap))
+    );
+    assert_eq!(c.client.agent_usage(&agent), (2, 2));
+
+    // An invalid proposal does not use up the allowance.
+    c.env.ledger().set_timestamp(1_000 + 86_400);
+    assert_eq!(
+        c.client
+            .try_propose(&agent, &expense(&c, funder_a(&c.env), 0, id(&c.env, 73))),
+        Err(Ok(Error::InvalidAmount))
+    );
+    assert_eq!(c.client.agent_usage(&agent), (0, 2));
+    c.client.propose(
+        &agent,
+        &expense(&c, funder_a(&c.env), 1_0000000, id(&c.env, 74)),
+    );
+    assert_eq!(c.client.agent_usage(&agent), (1, 2));
+}
+
+#[test]
+fn removing_an_agent_removes_its_policy() {
+    let c = setup();
+    let agent = Address::generate(&c.env);
+    pass(&c, &grant(&c, &agent, &["expense", "pay"], 3));
+    pass(&c, &Action::RemoveMember(agent.clone()));
+    assert_eq!(c.client.role(&agent), None);
+    assert_eq!(c.client.agent_policy(&agent), None);
+    assert_eq!(
+        c.client
+            .try_propose(&agent, &expense(&c, funder_a(&c.env), 1, id(&c.env, 80))),
+        Err(Ok(Error::Unauthorized))
+    );
+}
+
+#[test]
+fn an_agent_cannot_be_turned_into_a_decider_by_itself() {
+    let c = setup();
+    let agent = Address::generate(&c.env);
+    pass(&c, &grant(&c, &agent, &["expense"], 3));
+    let promote = Action::AddMember(MemberChange {
+        member: agent.clone(),
+        role: Role::Admin,
+    });
+    assert_eq!(
+        c.client.try_propose(&agent, &promote),
+        Err(Ok(Error::AgentNotAllowed))
+    );
+}
+
+#[test]
+fn agent_events_follow_the_standard() {
+    let c = setup();
+    cop_lines(&c);
+    let addr = c.client.address.clone();
+    let agent = Address::generate(&c.env);
+    let pid = c
+        .client
+        .propose(&c.coordinator, &grant(&c, &agent, &["expense"], 4));
+    c.client.approve(&c.approver, &pid);
+    let events = c.env.events().all().filter_by_contract(&addr);
+    assert_shape(
+        &events.events()[0],
+        "agent_set",
+        &[
+            "allowed",
+            "daily_cap",
+            "proposal_id",
+            "proposer",
+            "approver",
+        ],
+    );
+
+    c.client.propose(
+        &agent,
+        &expense(&c, funder_a(&c.env), 1_0000000, id(&c.env, 90)),
+    );
+    let events = c.env.events().all().filter_by_contract(&addr);
+    assert_shape(
+        &events.events()[0],
+        "agent_proposed",
+        &["proposal_id", "kind", "used_today", "daily_cap"],
+    );
+    assert_shape(
+        &events.events()[1],
+        "proposal_created",
+        &["proposer", "kind"],
+    );
 }

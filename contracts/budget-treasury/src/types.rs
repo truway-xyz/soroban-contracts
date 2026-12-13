@@ -1,16 +1,40 @@
-use soroban_sdk::{contracterror, contracttype, Address, BytesN, Symbol};
+use soroban_sdk::{contracterror, contracttype, Address, BytesN, Symbol, Vec};
 
 /// What a member may do.
 ///
 /// * `Admin`: propose any action; approve or reject any proposal.
 /// * `Approver`: approve or reject budgets, expenses and payments.
 /// * `Operator`: propose expenses and payments only.
+/// * `Agent`: an automated member (an AI agent or a keeper) with its own key.
+///   It may only propose the kinds its [`AgentPolicy`] lists, up to a daily
+///   cap, and can never approve or reject anything but its own proposals.
+///   Agents are added only through `Action::SetAgent`, so none exists
+///   without a policy.
 #[contracttype]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Role {
     Admin,
     Approver,
     Operator,
+    Agent,
+}
+
+/// What an agent may propose. `allowed` holds proposal kinds (`expense`,
+/// `pay`); `daily_cap` bounds how many proposals it can open per UTC day, so
+/// a compromised or misbehaving agent can at most flood the queue a little.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AgentPolicy {
+    pub allowed: Vec<Symbol>,
+    pub daily_cap: u32,
+}
+
+/// Grants (or updates) an agent membership with its policy.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AgentGrant {
+    pub agent: Address,
+    pub policy: AgentPolicy,
 }
 
 /// A budget line of a project, funded by one source. Amounts are fixed point
@@ -116,6 +140,8 @@ pub enum Action {
     AddMember(MemberChange),
     RemoveMember(Address),
     Upgrade(BytesN<32>),
+    /// Added in 0.5. Appended so proposals stored by 0.4 still decode.
+    SetAgent(AgentGrant),
 }
 
 #[contracttype]
@@ -167,4 +193,12 @@ pub enum Error {
     /// Members live in instance storage, loaded on every call, so their
     /// number is capped at `MAX_MEMBERS`.
     TooManyMembers = 16,
+    /// The agent's policy does not list this kind of proposal, or the kind
+    /// can never be delegated to an agent.
+    AgentNotAllowed = 17,
+    /// The agent already opened `daily_cap` proposals today (UTC).
+    AgentDailyCap = 18,
+    /// Agents are added with `SetAgent`, which carries their policy, never
+    /// with `AddMember`. Also raised for an empty policy or a zero cap.
+    AgentPolicyRequired = 19,
 }

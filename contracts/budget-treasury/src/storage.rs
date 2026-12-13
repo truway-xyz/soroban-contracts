@@ -1,7 +1,7 @@
 use soroban_sdk::{contracttype, Address, BytesN, Env, Map, Symbol};
 use truway_common::ttl;
 
-use crate::types::{BudgetLine, FundKey, LineKey, Proposal, Role};
+use crate::types::{AgentPolicy, BudgetLine, FundKey, LineKey, Proposal, Role};
 
 /// Storage keys. Variant names are part of the on-ledger encoding: never
 /// rename or remove one used by a deployed instance without a migration.
@@ -15,6 +15,10 @@ pub enum DataKey {
     Line(LineKey),
     Funds(FundKey),
     Receipt(BytesN<32>),
+    // Added in 0.5.
+    AgentPolicy(Address),
+    /// Proposals an agent opened on a UTC day (temporary storage).
+    AgentDay(Address, u64),
 }
 
 pub(crate) fn token(env: &Env) -> Address {
@@ -91,4 +95,40 @@ pub(crate) fn set_receipt_use(env: &Env, hash: &BytesN<32>, proposal_id: u64) {
     let k = DataKey::Receipt(hash.clone());
     env.storage().persistent().set(&k, &proposal_id);
     ttl::extend_persistent(env, &k);
+}
+
+pub(crate) fn agent_policy(env: &Env, agent: &Address) -> Option<AgentPolicy> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::AgentPolicy(agent.clone()))
+}
+
+pub(crate) fn set_agent_policy(env: &Env, agent: &Address, policy: &AgentPolicy) {
+    let k = DataKey::AgentPolicy(agent.clone());
+    env.storage().persistent().set(&k, policy);
+    ttl::extend_persistent(env, &k);
+}
+
+pub(crate) fn remove_agent_policy(env: &Env, agent: &Address) {
+    env.storage()
+        .persistent()
+        .remove(&DataKey::AgentPolicy(agent.clone()));
+}
+
+/// Ledgers a day counter must outlive: two days at ~5 s per ledger.
+const DAY_COUNTER_TTL: u32 = 2 * 17_280;
+
+pub(crate) fn agent_day_count(env: &Env, agent: &Address, day: u64) -> u32 {
+    env.storage()
+        .temporary()
+        .get(&DataKey::AgentDay(agent.clone(), day))
+        .unwrap_or(0)
+}
+
+pub(crate) fn set_agent_day_count(env: &Env, agent: &Address, day: u64, count: u32) {
+    let k = DataKey::AgentDay(agent.clone(), day);
+    env.storage().temporary().set(&k, &count);
+    env.storage()
+        .temporary()
+        .extend_ttl(&k, DAY_COUNTER_TTL, DAY_COUNTER_TTL);
 }
