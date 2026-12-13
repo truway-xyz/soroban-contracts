@@ -142,6 +142,50 @@ pub enum Action {
     Upgrade(BytesN<32>),
     /// Added in 0.5. Appended so proposals stored by 0.4 still decode.
     SetAgent(AgentGrant),
+    /// Allows a SEP-56 vault as a reserve destination, with the most of a
+    /// fund (in basis points) that may sit in it. Sensitive. Added in 0.5.
+    AllowVault(VaultGrant),
+    /// Moves idle funds of one source into an allowed vault. Added in 0.5.
+    Invest(ReserveMove),
+    /// Returns financial returns earned by a source's funds to whoever the
+    /// funder designates (public money: returns go back to the treasury of
+    /// origin). Added in 0.5.
+    RefundYield(Refund),
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VaultGrant {
+    pub vault: Address,
+    /// 0 removes the vault from the allow list.
+    pub max_bps: u32,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReserveMove {
+    pub project: BytesN<32>,
+    pub source: BytesN<32>,
+    pub vault: Address,
+    pub amount: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Refund {
+    pub project: BytesN<32>,
+    pub source: BytesN<32>,
+    pub to: Address,
+    pub amount: i128,
+    pub reference: BytesN<32>,
+}
+
+/// What one source holds in one vault: what it put in, and the shares.
+#[contracttype]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ReservePosition {
+    pub principal: i128,
+    pub shares: i128,
 }
 
 #[contracttype]
@@ -201,4 +245,10 @@ pub enum Error {
     /// Agents are added with `SetAgent`, which carries their policy, never
     /// with `AddMember`. Also raised for an empty policy or a zero cap.
     AgentPolicyRequired = 19,
+    /// The vault is not on the allow list.
+    VaultNotAllowed = 20,
+    /// The move would put more of the fund in the vault than its cap.
+    ReserveCapExceeded = 21,
+    /// A refund larger than the returns the source has earned.
+    YieldExceeded = 22,
 }

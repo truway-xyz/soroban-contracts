@@ -1101,3 +1101,232 @@ fn agent_events_follow_the_standard() {
         &["proposer", "kind"],
     );
 }
+
+// ---- Reserve and financial returns (0.5) ----
+
+use crate::{Refund, ReserveMove, VaultGrant};
+use reserve_vault::{ReserveVault, ReserveVaultClient};
+
+/// USDC line with 1,500 of funds, and an allowed vault capped at 80 %.
+fn with_vault(c: &Ctx) -> ReserveVaultClient<'static> {
+    usdc_line(c);
+    let vault = ReserveVaultClient::new(
+        &c.env,
+        &c.env.register(ReserveVault, (c.token.address.clone(),)),
+    );
+    pass(
+        c,
+        &Action::AllowVault(VaultGrant {
+            vault: vault.address.clone(),
+            max_bps: 8_000,
+        }),
+    );
+    vault
+}
+
+fn invest(c: &Ctx, vault: &Address, amount: i128) -> Action {
+    Action::Invest(ReserveMove {
+        project: project(&c.env),
+        source: funder_a(&c.env),
+        vault: vault.clone(),
+        amount,
+    })
+}
+
+#[test]
+fn idle_funds_go_to_an_allowed_vault_within_its_cap() {
+    let c = setup();
+    let vault = with_vault(&c);
+    let stranger = ReserveVaultClient::new(
+        &c.env,
+        &c.env.register(ReserveVault, (c.token.address.clone(),)),
+    );
+    assert_eq!(
+        c.client
+            .try_propose(&c.coordinator, &invest(&c, &stranger.address, 1)),
+        Err(Ok(Error::VaultNotAllowed))
+    );
+    // 80 % of 1,500 is 1,200.
+    assert_eq!(
+        c.client
+            .try_propose(&c.coordinator, &invest(&c, &vault.address, 1_201_0000000)),
+        Err(Ok(Error::ReserveCapExceeded))
+    );
+    pass(&c, &invest(&c, &vault.address, 1_000_0000000));
+    assert_eq!(
+        c.client.funds(&project(&c.env), &funder_a(&c.env)),
+        500_0000000
+    );
+    assert_eq!(
+        c.client
+            .reserve(&project(&c.env), &funder_a(&c.env), &vault.address),
+        (1_000_0000000, 1_000_0000000, 1_000_0000000)
+    );
+    assert_eq!(c.token.balance(&vault.address), 1_000_0000000);
+    // The cap counts what is already in the vault.
+    assert_eq!(
+        c.client
+            .try_propose(&c.coordinator, &invest(&c, &vault.address, 201_0000000)),
+        Err(Ok(Error::ReserveCapExceeded))
+    );
+}
+
+#[test]
+fn an_agent_brings_funds_back_and_returns_are_booked_to_the_funder() {
+    let c = setup();
+    let vault = with_vault(&c);
+    let agent = Address::generate(&c.env);
+    pass(&c, &grant(&c, &agent, &["invest", "pay"], 10));
+
+    // The agent proposes the investment; a person approves it.
+    let pid = c
+        .client
+        .propose(&agent, &invest(&c, &vault.address, 1_000_0000000));
+    c.client.approve(&c.approver, &pid);
+
+    // The vault earns 10 % (simulated on testnet with accrue).
+    let donor = Address::generate(&c.env);
+    token::StellarAssetClient::new(&c.env, &c.token.address).mint(&donor, &100_0000000);
+    vault.accrue(&donor, &100_0000000);
+    assert_eq!(
+        c.client
+            .reserve(&project(&c.env), &funder_a(&c.env), &vault.address)
+            .2,
+        1_100_0000000
+    );
+
+    // Half comes back: 500 of principal and 50 of returns.
+    let earned = c.client.divest(
+        &agent,
+        &project(&c.env),
+        &funder_a(&c.env),
+        &vault.address,
+        &550_0000000,
+    );
+    assert_eq!(earned, 50_0000000);
+    assert_eq!(
+        c.client.funds(&project(&c.env), &funder_a(&c.env)),
+        1_000_0000000
+    );
+    assert_eq!(
+        c.client.yield_of(&project(&c.env), &funder_a(&c.env)),
+        50_0000000
+    );
+
+    // The rest comes back whole.
+    let earned = c.client.divest(
+        &agent,
+        &project(&c.env),
+        &funder_a(&c.env),
+        &vault.address,
+        &550_0000000,
+    );
+    assert_eq!(earned, 50_0000000);
+    assert_eq!(
+        c.client
+            .reserve(&project(&c.env), &funder_a(&c.env), &vault.address),
+        (0, 0, 0)
+    );
+    assert_eq!(
+        c.client.funds(&project(&c.env), &funder_a(&c.env)),
+        1_500_0000000
+    );
+    assert_eq!(
+        c.client.yield_of(&project(&c.env), &funder_a(&c.env)),
+        100_0000000
+    );
+    // Returns are not budget money: they wait for the refund.
+    assert_eq!(c.token.balance(&c.client.address), 1_600_0000000);
+}
+
+#[test]
+fn returns_are_refunded_by_two_people_and_never_more_than_earned() {
+    let c = setup();
+    let vault = with_vault(&c);
+    pass(&c, &invest(&c, &vault.address, 1_000_0000000));
+    let donor = Address::generate(&c.env);
+    token::StellarAssetClient::new(&c.env, &c.token.address).mint(&donor, &40_0000000);
+    vault.accrue(&donor, &40_0000000);
+    c.client.divest(
+        &c.coordinator,
+        &project(&c.env),
+        &funder_a(&c.env),
+        &vault.address,
+        &1_040_0000000,
+    );
+    let treasury_of_origin = Address::generate(&c.env);
+    let refund = |amount| {
+        Action::RefundYield(Refund {
+            project: project(&c.env),
+            source: funder_a(&c.env),
+            to: treasury_of_origin.clone(),
+            amount,
+            reference: id(&c.env, 99),
+        })
+    };
+    assert_eq!(
+        c.client.try_propose(&c.coordinator, &refund(41_0000000)),
+        Err(Ok(Error::YieldExceeded))
+    );
+    pass(&c, &refund(40_0000000));
+    assert_eq!(c.token.balance(&treasury_of_origin), 40_0000000);
+    assert_eq!(c.client.yield_of(&project(&c.env), &funder_a(&c.env)), 0);
+}
+
+#[test]
+fn only_members_divest_and_never_more_than_the_position() {
+    let c = setup();
+    let vault = with_vault(&c);
+    pass(&c, &invest(&c, &vault.address, 100_0000000));
+    let outsider = Address::generate(&c.env);
+    assert_eq!(
+        c.client.try_divest(
+            &outsider,
+            &project(&c.env),
+            &funder_a(&c.env),
+            &vault.address,
+            &1
+        ),
+        Err(Ok(Error::Unauthorized))
+    );
+    assert_eq!(
+        c.client.try_divest(
+            &c.coordinator,
+            &project(&c.env),
+            &funder_a(&c.env),
+            &vault.address,
+            &100_0000001
+        ),
+        Err(Ok(Error::InsufficientFunds))
+    );
+}
+
+#[test]
+fn reserve_events_follow_the_standard() {
+    let c = setup();
+    let vault = with_vault(&c);
+    let addr = c.client.address.clone();
+    pass(&c, &invest(&c, &vault.address, 100_0000000));
+    let events = c.env.events().all().filter_by_contract(&addr);
+    assert_shape(
+        &events.events()[0],
+        "reserve_moved",
+        &["vault", "direction", "amount", "principal", "shares", "by"],
+    );
+    let donor = Address::generate(&c.env);
+    token::StellarAssetClient::new(&c.env, &c.token.address).mint(&donor, &10_0000000);
+    vault.accrue(&donor, &10_0000000);
+    c.client.divest(
+        &c.coordinator,
+        &project(&c.env),
+        &funder_a(&c.env),
+        &vault.address,
+        &110_0000000,
+    );
+    let events = c.env.events().all().filter_by_contract(&addr);
+    assert_shape(
+        &events.events()[1],
+        "yield_accrued",
+        &["vault", "amount", "total"],
+    );
+}

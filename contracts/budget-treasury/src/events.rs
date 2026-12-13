@@ -169,3 +169,62 @@ pub struct AgentProposed {
     pub used_today: u32,
     pub daily_cap: u32,
 }
+
+/// Topics: `("reserve_moved", project, source)`. Funds of a source went into
+/// (`direction = in`) or came back from (`out`) a vault. Added in 0.5.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReserveMoved {
+    #[topic]
+    pub project: BytesN<32>,
+    #[topic]
+    pub source: BytesN<32>,
+    pub vault: Address,
+    pub direction: Symbol,
+    pub amount: i128,
+    pub principal: i128,
+    pub shares: i128,
+    pub by: Address,
+}
+
+/// Topics: `("yield_accrued", project, source)`. Returns realised when funds
+/// came back from a vault; `total` is what the source has earned and not yet
+/// refunded. Added in 0.5.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct YieldAccrued {
+    #[topic]
+    pub project: BytesN<32>,
+    #[topic]
+    pub source: BytesN<32>,
+    pub vault: Address,
+    pub amount: i128,
+    pub total: i128,
+}
+
+/// Topics: `("yield_refunded", project, source)`. Added in 0.5.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct YieldRefunded {
+    #[topic]
+    pub project: BytesN<32>,
+    #[topic]
+    pub source: BytesN<32>,
+    pub to: Address,
+    pub amount: i128,
+    pub reference: BytesN<32>,
+    pub remaining: i128,
+    pub proposal_id: u64,
+    pub proposer: Address,
+    pub approver: Address,
+}
+
+/// Topics: `("vault_allowed", vault)`. `max_bps = 0` removes it. Added in 0.5.
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VaultAllowed {
+    #[topic]
+    pub vault: Address,
+    pub max_bps: u32,
+    pub proposal_id: u64,
+}

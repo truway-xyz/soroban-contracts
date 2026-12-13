@@ -35,10 +35,11 @@ pub use contract::{
 pub use events::{
     AgentProposed, AgentSet, BudgetSet, ContractUpgraded, ExpenseRecorded, MemberAdded,
     MemberRemoved, PaymentExecuted, ProjectFunded, ProposalCreated, ProposalExecuted,
-    ProposalRejected,
+    ProposalRejected, ReserveMoved, VaultAllowed, YieldAccrued, YieldRefunded,
 };
 pub use storage::DataKey;
 pub use types::{
     Action, AgentGrant, AgentPolicy, BudgetChange, BudgetLine, Error, Expense, FundKey, LineKey,
-    MemberChange, Payment, Proposal, ProposalStatus, Role,
+    MemberChange, Payment, Proposal, ProposalStatus, Refund, ReserveMove, ReservePosition, Role,
+    VaultGrant,
 };

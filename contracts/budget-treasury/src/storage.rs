@@ -1,7 +1,7 @@
 use soroban_sdk::{contracttype, Address, BytesN, Env, Map, Symbol};
 use truway_common::ttl;
 
-use crate::types::{AgentPolicy, BudgetLine, FundKey, LineKey, Proposal, Role};
+use crate::types::{AgentPolicy, BudgetLine, FundKey, LineKey, Proposal, ReservePosition, Role};
 
 /// Storage keys. Variant names are part of the on-ledger encoding: never
 /// rename or remove one used by a deployed instance without a migration.
@@ -19,6 +19,11 @@ pub enum DataKey {
     AgentPolicy(Address),
     /// Proposals an agent opened on a UTC day (temporary storage).
     AgentDay(Address, u64),
+    /// Allowed vault and its cap in basis points.
+    Vault(Address),
+    Reserve(FundKey, Address),
+    /// Returns earned by a source's funds and not yet refunded.
+    Yield(FundKey),
 }
 
 pub(crate) fn token(env: &Env) -> Address {
@@ -131,4 +136,47 @@ pub(crate) fn set_agent_day_count(env: &Env, agent: &Address, day: u64, count: u
     env.storage()
         .temporary()
         .extend_ttl(&k, DAY_COUNTER_TTL, DAY_COUNTER_TTL);
+}
+
+pub(crate) fn vault_cap(env: &Env, vault: &Address) -> u32 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::Vault(vault.clone()))
+        .unwrap_or(0)
+}
+
+pub(crate) fn set_vault_cap(env: &Env, vault: &Address, bps: u32) {
+    let k = DataKey::Vault(vault.clone());
+    if bps == 0 {
+        env.storage().persistent().remove(&k);
+    } else {
+        env.storage().persistent().set(&k, &bps);
+        ttl::extend_persistent(env, &k);
+    }
+}
+
+pub(crate) fn reserve(env: &Env, fund: &FundKey, vault: &Address) -> ReservePosition {
+    env.storage()
+        .persistent()
+        .get(&DataKey::Reserve(fund.clone(), vault.clone()))
+        .unwrap_or_default()
+}
+
+pub(crate) fn set_reserve(env: &Env, fund: &FundKey, vault: &Address, pos: &ReservePosition) {
+    let k = DataKey::Reserve(fund.clone(), vault.clone());
+    env.storage().persistent().set(&k, pos);
+    ttl::extend_persistent(env, &k);
+}
+
+pub(crate) fn yield_of(env: &Env, fund: &FundKey) -> i128 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::Yield(fund.clone()))
+        .unwrap_or(0)
+}
+
+pub(crate) fn set_yield(env: &Env, fund: &FundKey, amount: i128) {
+    let k = DataKey::Yield(fund.clone());
+    env.storage().persistent().set(&k, &amount);
+    ttl::extend_persistent(env, &k);
 }

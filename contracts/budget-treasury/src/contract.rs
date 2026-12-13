@@ -1,18 +1,19 @@
+use soroban_sdk::auth::{ContractContext, InvokerContractAuthEntry, SubContractInvocation};
 use soroban_sdk::{
-    contract, contractimpl, contractmeta, panic_with_error, symbol_short, token, Address, BytesN,
-    ContractExecutable, Env, Map, String, Symbol, Vec,
+    contract, contractclient, contractimpl, contractmeta, panic_with_error, symbol_short, token,
+    vec, Address, BytesN, ContractExecutable, Env, IntoVal, Map, String, Symbol, Vec,
 };
 use truway_common::ttl;
 
 use crate::events::{
     AgentProposed, AgentSet, BudgetSet, ContractUpgraded, ExpenseRecorded, MemberAdded,
     MemberRemoved, PaymentExecuted, ProjectFunded, ProposalCreated, ProposalExecuted,
-    ProposalRejected,
+    ProposalRejected, ReserveMoved, VaultAllowed, YieldAccrued, YieldRefunded,
 };
 use crate::storage;
 use crate::types::{
     Action, AgentGrant, AgentPolicy, BudgetChange, BudgetLine, Error, Expense, FundKey, LineKey,
-    MemberChange, Payment, Proposal, ProposalStatus, Role,
+    MemberChange, Payment, Proposal, ProposalStatus, Refund, ReserveMove, Role, VaultGrant,
 };
 
 // Declares the open standard this contract implements, so indexers, auditors
@@ -33,6 +34,69 @@ pub const MAX_AGENT_DAILY_CAP: u32 = 500;
 
 const DAY_SECONDS: u64 = 86_400;
 
+/// The part of SEP-56 the reserve uses. Any compliant vault works.
+#[allow(dead_code)]
+#[contractclient(name = "VaultClient")]
+pub trait Sep56Vault {
+    fn deposit(env: Env, assets: i128, receiver: Address, from: Address, operator: Address)
+        -> i128;
+    fn withdraw(
+        env: Env,
+        assets: i128,
+        receiver: Address,
+        owner: Address,
+        operator: Address,
+    ) -> i128;
+    fn convert_to_assets(env: Env, shares: i128) -> i128;
+}
+
+fn fund_key(project: &BytesN<32>, source: &BytesN<32>) -> FundKey {
+    FundKey {
+        project: project.clone(),
+        source: source.clone(),
+    }
+}
+
+fn check_vault_grant(g: &VaultGrant) -> Result<(), Error> {
+    if g.max_bps > 10_000 {
+        return Err(Error::InvalidAmount);
+    }
+    Ok(())
+}
+
+/// An investment needs an allowed vault, liquid funds, and room under the
+/// vault's cap measured against everything the source holds.
+fn check_invest(env: &Env, m: &ReserveMove) -> Result<(), Error> {
+    if m.amount <= 0 {
+        return Err(Error::InvalidAmount);
+    }
+    let cap = storage::vault_cap(env, &m.vault);
+    if cap == 0 {
+        return Err(Error::VaultNotAllowed);
+    }
+    let fund = fund_key(&m.project, &m.source);
+    let liquid = storage::funds(env, &fund);
+    if liquid < m.amount {
+        return Err(Error::InsufficientFunds);
+    }
+    let pos = storage::reserve(env, &fund, &m.vault);
+    let held = liquid + pos.principal;
+    if (pos.principal + m.amount) * 10_000 > held * cap as i128 {
+        return Err(Error::ReserveCapExceeded);
+    }
+    Ok(())
+}
+
+fn check_refund(env: &Env, r: &Refund) -> Result<(), Error> {
+    if r.amount <= 0 {
+        return Err(Error::InvalidAmount);
+    }
+    if r.amount > storage::yield_of(env, &fund_key(&r.project, &r.source)) {
+        return Err(Error::YieldExceeded);
+    }
+    Ok(())
+}
+
 #[contract]
 pub struct BudgetTreasury;
 
@@ -49,13 +113,18 @@ fn kind_of(action: &Action) -> Symbol {
         Action::RemoveMember(_) => symbol_short!("rm_mbr"),
         Action::Upgrade(_) => symbol_short!("upgrade"),
         Action::SetAgent(_) => symbol_short!("set_agent"),
+        Action::AllowVault(_) => symbol_short!("allow_vlt"),
+        Action::Invest(_) => symbol_short!("invest"),
+        Action::RefundYield(_) => symbol_short!("refund"),
     }
 }
 
 /// Kinds an agent may ever be allowed to propose. Budgets, membership and
 /// code changes stay with people.
 fn delegable(kind: &Symbol) -> bool {
-    *kind == symbol_short!("expense") || *kind == symbol_short!("pay")
+    *kind == symbol_short!("expense")
+        || *kind == symbol_short!("pay")
+        || *kind == symbol_short!("invest")
 }
 
 fn check_agent_grant(env: &Env, g: &AgentGrant) -> Result<(), Error> {
@@ -95,7 +164,11 @@ fn spend_agent_allowance(
 fn is_sensitive(action: &Action) -> bool {
     matches!(
         action,
-        Action::AddMember(_) | Action::RemoveMember(_) | Action::Upgrade(_) | Action::SetAgent(_)
+        Action::AddMember(_)
+            | Action::RemoveMember(_)
+            | Action::Upgrade(_)
+            | Action::SetAgent(_)
+            | Action::AllowVault(_)
     )
 }
 
@@ -232,6 +305,9 @@ fn validate(env: &Env, action: &Action) -> Result<(), Error> {
         Action::AddMember(m) => members_with(env, m).map(|_| ()),
         Action::RemoveMember(member) => members_without(env, member).map(|_| ()),
         Action::SetAgent(g) => check_agent_grant(env, g),
+        Action::AllowVault(g) => check_vault_grant(g),
+        Action::Invest(m) => check_invest(env, m),
+        Action::RefundYield(r) => check_refund(env, r),
         Action::Upgrade(_) => Ok(()),
     }
 }
@@ -312,6 +388,8 @@ impl BudgetTreasury {
         let kind = kind_of(&action);
         let allowed = match &action {
             Action::RecordExpense(_) | Action::Pay(_) => role != Role::Approver,
+            // An agent may propose an investment if its policy allows it.
+            Action::Invest(_) => role == Role::Admin || role == Role::Agent,
             _ => role == Role::Admin,
         };
         if role == Role::Agent {
@@ -543,6 +621,75 @@ impl BudgetTreasury {
                 env.deployer()
                     .update_current_contract(ContractExecutable::Wasm(hash.clone()));
             }
+            Action::AllowVault(g) => {
+                check_vault_grant(g)?;
+                storage::set_vault_cap(env, &g.vault, g.max_bps);
+                VaultAllowed {
+                    vault: g.vault.clone(),
+                    max_bps: g.max_bps,
+                    proposal_id: proposal.id,
+                }
+                .publish(env);
+            }
+            Action::Invest(m) => {
+                check_invest(env, m)?;
+                let me = env.current_contract_address();
+                let token = storage::token(env);
+                // The vault pulls the assets from this contract, a call this
+                // contract does not make itself, so it authorises it ahead.
+                env.authorize_as_current_contract(vec![
+                    env,
+                    InvokerContractAuthEntry::Contract(SubContractInvocation {
+                        context: ContractContext {
+                            contract: token,
+                            fn_name: Symbol::new(env, "transfer"),
+                            args: (me.clone(), m.vault.clone(), m.amount).into_val(env),
+                        },
+                        sub_invocations: vec![env],
+                    }),
+                ]);
+                let shares = VaultClient::new(env, &m.vault).deposit(&m.amount, &me, &me, &me);
+                let fund = fund_key(&m.project, &m.source);
+                storage::set_funds(env, &fund, storage::funds(env, &fund) - m.amount);
+                let mut pos = storage::reserve(env, &fund, &m.vault);
+                pos.principal += m.amount;
+                pos.shares += shares;
+                storage::set_reserve(env, &fund, &m.vault, &pos);
+                ReserveMoved {
+                    project: m.project.clone(),
+                    source: m.source.clone(),
+                    vault: m.vault.clone(),
+                    direction: symbol_short!("in"),
+                    amount: m.amount,
+                    principal: pos.principal,
+                    shares: pos.shares,
+                    by: approver.clone(),
+                }
+                .publish(env);
+            }
+            Action::RefundYield(r) => {
+                check_refund(env, r)?;
+                let fund = fund_key(&r.project, &r.source);
+                let remaining = storage::yield_of(env, &fund) - r.amount;
+                storage::set_yield(env, &fund, remaining);
+                token::TokenClient::new(env, &storage::token(env)).transfer(
+                    &env.current_contract_address(),
+                    &r.to,
+                    &r.amount,
+                );
+                YieldRefunded {
+                    project: r.project.clone(),
+                    source: r.source.clone(),
+                    to: r.to.clone(),
+                    amount: r.amount,
+                    reference: r.reference.clone(),
+                    remaining,
+                    proposal_id: proposal.id,
+                    proposer: proposal.proposer.clone(),
+                    approver: approver.clone(),
+                }
+                .publish(env);
+            }
             Action::SetAgent(g) => {
                 check_agent_grant(env, g)?;
                 storage::set_members(env, &members_with_role(env, &g.agent, Role::Agent)?);
@@ -561,7 +708,101 @@ impl BudgetTreasury {
         Ok(())
     }
 
+    /// Brings funds back from a vault into the treasury. Any member may call
+    /// it, agents included, with no second signature: the money can only
+    /// return to this contract, so it cannot be diverted. Whatever exceeds
+    /// the principal is booked as returns of that source.
+    pub fn divest(
+        env: Env,
+        caller: Address,
+        project: BytesN<32>,
+        source: BytesN<32>,
+        vault: Address,
+        amount: i128,
+    ) -> Result<i128, Error> {
+        caller.require_auth();
+        role_of(&env, &caller).ok_or(Error::Unauthorized)?;
+        if amount <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+        let fund = fund_key(&project, &source);
+        let mut pos = storage::reserve(&env, &fund, &vault);
+        let vc = VaultClient::new(&env, &vault);
+        let value = if pos.shares > 0 {
+            vc.convert_to_assets(&pos.shares)
+        } else {
+            0
+        };
+        if amount > value {
+            return Err(Error::InsufficientFunds);
+        }
+        let me = env.current_contract_address();
+        let burned = vc.withdraw(&amount, &me, &me, &me);
+        // Principal leaves in proportion to the share of the position taken.
+        let principal_part = if amount == value {
+            pos.principal
+        } else {
+            pos.principal * amount / value
+        };
+        let earned = amount - principal_part;
+        pos.principal -= principal_part;
+        pos.shares -= burned;
+        storage::set_reserve(&env, &fund, &vault, &pos);
+        storage::set_funds(&env, &fund, storage::funds(&env, &fund) + principal_part);
+        ReserveMoved {
+            project: project.clone(),
+            source: source.clone(),
+            vault: vault.clone(),
+            direction: symbol_short!("out"),
+            amount,
+            principal: pos.principal,
+            shares: pos.shares,
+            by: caller,
+        }
+        .publish(&env);
+        if earned > 0 {
+            let total = storage::yield_of(&env, &fund) + earned;
+            storage::set_yield(&env, &fund, total);
+            YieldAccrued {
+                project,
+                source,
+                vault,
+                amount: earned,
+                total,
+            }
+            .publish(&env);
+        }
+        ttl::extend_instance(&env);
+        Ok(earned)
+    }
+
     // ---- Reads ----
+
+    /// Cap of an allowed vault in basis points (0 if not allowed).
+    pub fn vault_cap(env: Env, vault: Address) -> u32 {
+        storage::vault_cap(&env, &vault)
+    }
+
+    /// Principal, shares and current value of a source's position in a vault.
+    pub fn reserve(
+        env: Env,
+        project: BytesN<32>,
+        source: BytesN<32>,
+        vault: Address,
+    ) -> (i128, i128, i128) {
+        let pos = storage::reserve(&env, &fund_key(&project, &source), &vault);
+        let value = if pos.shares > 0 {
+            VaultClient::new(&env, &vault).convert_to_assets(&pos.shares)
+        } else {
+            0
+        };
+        (pos.principal, pos.shares, value)
+    }
+
+    /// Returns earned by a source and not yet refunded.
+    pub fn yield_of(env: Env, project: BytesN<32>, source: BytesN<32>) -> i128 {
+        storage::yield_of(&env, &fund_key(&project, &source))
+    }
 
     pub fn version(env: Env) -> String {
         String::from_str(&env, VERSION)

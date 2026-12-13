@@ -226,6 +226,7 @@ dependencies = [
 name = "budget-treasury"
 version = "0.5.0"
 dependencies = [
+ "reserve-vault",
  "soroban-sdk",
  "truway-common",
 ]
@@ -1156,6 +1157,13 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.118",
+]
+
+[[package]]
+name = "reserve-vault"
+version = "0.1.0"
+dependencies = [
+ "soroban-sdk",
 ]
 
 [[package]]

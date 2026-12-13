@@ -19,3 +19,4 @@ truway-common = { workspace = true }
 
 [dev-dependencies]
 soroban-sdk = { workspace = true, features = ["testutils"] }
+reserve-vault = { path = "../reserve-vault" }
